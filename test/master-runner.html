@@ -1,0 +1,443 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RELAY Master Acceptance Tests</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:1100px;margin:30px auto;padding:0 18px;background:#f4f6f8;color:#20242b}
+h1{margin-bottom:5px}
+p{line-height:1.5}
+button{padding:12px 22px;background:#167c68;color:white;border:0;border-radius:6px;cursor:pointer;font-weight:bold}
+button:disabled{opacity:.6}
+#summary{margin:20px 0;padding:15px;background:white;border-radius:8px;font-weight:bold}
+table{width:100%;border-collapse:collapse;background:white;margin-top:15px}
+th,td{padding:11px;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}
+th{background:#e9edf2}
+.pass{color:#168044;font-weight:bold}
+.fail{color:#c62828;font-weight:bold}
+.manual{color:#a66a00;font-weight:bold}
+.section{background:#e9edf2;font-weight:bold}
+small{color:#596273}
+</style>
+</head>
+<body>
+<h1>RELAY — Master Acceptance Runner</h1>
+<p>Automated checks for Tasks 12.1, 12.2, 12.3 and 12.4.</p>
+<p><small>Temporary database probes are automatically removed. Existing test suites are reused.</small></p>
+<button id="run">RUN ALL ACCEPTANCE CHECKS</button>
+<div id="summary">Ready. Press the button to begin.</div>
+<table>
+<thead><tr><th>Task</th><th>Check</th><th>Status</th><th>Details</th></tr></thead>
+<tbody id="results"></tbody>
+</table>
+
+<script type="module">
+import matcherTests from '../src/services/matcherService.test.js';
+import qrTests from '../src/services/qrService.test.js';
+import storageTests from '../src/services/storageService.test.js';
+import * as db from '../src/db.js';
+import { encode, decode, QRFormatError } from '../src/services/qrService.js';
+
+const button = document.getElementById('run');
+const tbody = document.getElementById('results');
+const summary = document.getElementById('summary');
+
+let counts = { PASS: 0, FAIL: 0, 'MANUAL CHECK': 0 };
+
+function report(task, name, status, details) {
+  const row = document.createElement('tr');
+
+  for (const value of [task, name, status, details]) {
+    const cell = document.createElement('td');
+    cell.textContent = value;
+    row.appendChild(cell);
+  }
+
+  row.children[2].className =
+    status === 'PASS' ? 'pass' :
+    status === 'FAIL' ? 'fail' : 'manual';
+
+  tbody.appendChild(row);
+  counts[status]++;
+}
+
+function section(task, name) {
+  const row = document.createElement('tr');
+  row.className = 'section';
+  const cell = document.createElement('td');
+  cell.colSpan = 4;
+  cell.textContent = task + ' — ' + name;
+  row.appendChild(cell);
+  tbody.appendChild(row);
+}
+
+async function check(task, name, callback) {
+  try {
+    const result = await callback();
+    report(task, name, 'PASS', result || 'Check passed.');
+  } catch (error) {
+    report(task, name, 'FAIL', error?.message || String(error));
+  }
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+async function run() {
+  button.disabled = true;
+  button.textContent = 'RUNNING...';
+  tbody.replaceChildren();
+  counts = { PASS: 0, FAIL: 0, 'MANUAL CHECK': 0 };
+
+  try {
+    // TASK 11 — RETEST EXISTING AUTOMATED TESTS
+    section('Existing tests', 'Original 32-test regression suite');
+
+    for (const [suiteName, tests] of [
+      ['Matcher Service', matcherTests],
+      ['QR Service', qrTests],
+      ['Storage Validation', storageTests]
+    ]) {
+      for (const test of tests) {
+        await check('Regression', suiteName + ': ' + test.name, async () => {
+          await test.run();
+          return 'Passed';
+        });
+      }
+    }
+
+    // TASK 12.1 — OFFLINE FLOW
+    section('12.1', 'Offline flow');
+
+    await check('12.1', 'Browser environment', () => {
+      return 'Online: ' + navigator.onLine +
+        '; Browser: ' + navigator.userAgent;
+    });
+
+    await check('12.1', 'Service worker support', () => {
+      assert('serviceWorker' in navigator,
+        'Service workers are not supported.');
+      return 'Service workers supported.';
+    });
+
+    await check('12.1', 'Active RELAY service worker', async () => {
+      const registration = await navigator.serviceWorker.getRegistration();
+      assert(registration, 'No service worker registration found.');
+      assert(registration.active, 'No active service worker found.');
+      return 'Active worker found. Scope: ' + registration.scope;
+    });
+
+    await check('12.1', 'Service worker controls this page', () => {
+      assert(navigator.serviceWorker.controller,
+        'This page is not controlled. Reload after worker activation.');
+      return 'Page is controlled by the service worker.';
+    });
+
+    await check('12.1', 'Offline app-shell cache', async () => {
+      const names = await caches.keys();
+      const cacheName = names.find(name => name.startsWith('relay-'));
+      assert(cacheName, 'No RELAY cache found.');
+
+      const cache = await caches.open(cacheName);
+      const required = [
+        '/public/',
+        '/public/index.html',
+        '/src/main.js',
+        '/src/db.js',
+        '/src/router.js',
+        '/src/services/storageService.js',
+        '/src/services/matcherService.js',
+        '/src/services/qrService.js',
+        '/src/pages/dashboard.js',
+        '/src/pages/incidents.js',
+        '/src/pages/announcements.js',
+        '/src/pages/resources.js',
+        '/src/pages/matching.js',
+        '/src/pages/qrExchange.js',
+        '/public/vendor/qrcode.min.js',
+        '/public/vendor/jsQR.min.js'
+      ];
+
+      const missing = [];
+
+      for (const path of required) {
+        const response = await cache.match(location.origin + path);
+        if (!response) missing.push(path);
+      }
+
+      assert(missing.length === 0,
+        'Missing cache entries: ' + missing.join(', '));
+
+      return required.length + ' required app-shell assets cached.';
+    });
+
+    await check('12.1', 'IndexedDB persistence and cleanup', async () => {
+      const id = '__relay_acceptance_' +
+        (crypto.randomUUID?.() || Date.now());
+
+      const stores = [
+        'incidents',
+        'announcements',
+        'resources',
+        'requests'
+      ];
+
+      const completed = [];
+
+      try {
+        for (const store of stores) {
+          await db.put(store, { id, acceptanceProbe: true });
+          const records = await db.getAll(store);
+          assert(records.some(record => record.id === id),
+            'Could not read back test record from ' + store);
+          completed.push(store);
+        }
+      } finally {
+        for (const store of stores) {
+          try { await db.remove(store, id); } catch (_) {}
+        }
+      }
+
+      return 'Temporary write/read/delete succeeded in: ' +
+        completed.join(', ') + '.';
+    });
+
+    if (!navigator.onLine) {
+      report('12.1', 'Current browser network state',
+        'PASS', 'Browser is currently offline.');
+    } else {
+      report('12.1', 'Offline reload and record creation',
+        'MANUAL CHECK',
+        'Set DevTools Network to Offline, reload, create records and verify persistence.');
+    }
+
+    // TASK 12.2 — QR EXCHANGE
+    section('12.2', 'QR exchange');
+
+    await check('12.2', 'Incident QR round-trip', () => {
+      const incident = {
+        title: 'Acceptance test incident',
+        location: 'Test location',
+        severity: 'High',
+        category: 'Flood',
+        description: 'Automated QR test'
+      };
+
+      const decoded = decode(encode(incident, 'incident'));
+
+      assert(decoded.type === 'incident',
+        'Decoded record has incorrect type.');
+      assert(decoded.title === incident.title,
+        'Incident title did not survive QR round-trip.');
+      assert(decoded.location === incident.location,
+        'Incident location did not survive QR round-trip.');
+
+      return 'Incident encoded and decoded correctly.';
+    });
+
+    await check('12.2', 'Resource QR round-trip', () => {
+      const resource = {
+        type: 'Water',
+        quantity: 25,
+        unit: 'packs',
+        location: 'Test location',
+        contact: 'test@example.invalid'
+      };
+
+      const decoded = decode(encode(resource, 'resource'));
+
+      assert(decoded.type === 'resource',
+        'Decoded record has incorrect type.');
+      assert(decoded.quantity === 25,
+        'Resource quantity did not survive QR round-trip.');
+
+      return 'Resource encoded and decoded correctly.';
+    });
+
+    await check('12.2', 'Malformed QR sentinel rejection', () => {
+      try {
+        decode('{"hello":"world"}');
+      } catch (error) {
+        assert(error instanceof QRFormatError,
+          'Expected QRFormatError.');
+        assert(error.message.toLowerCase().includes('relay'),
+          'Error does not mention the missing relay sentinel.');
+        return error.message;
+      }
+
+      throw new Error('Malformed QR data was accepted.');
+    });
+
+    report('12.2', 'Real UI import and confirmation',
+      'MANUAL CHECK',
+      'Confirm imported record appears in the app and malformed data saves nothing.');
+
+    report('12.2', 'Camera QR scan',
+      'MANUAL CHECK',
+      'Test with a camera-enabled device if available.');
+
+    // TASK 12.3 — PWA
+    section('12.3', 'PWA installation and offline launch');
+
+    let manifestData = null;
+
+    await check('12.3', 'Manifest loads and parses', async () => {
+      const response = await fetch('/public/manifest.json');
+      assert(response.ok, 'Manifest returned HTTP ' + response.status);
+      manifestData = await response.json();
+      assert(manifestData.name, 'Manifest name is missing.');
+      return 'Manifest loaded successfully.';
+    });
+
+    await check('12.3', 'Manifest launch URL and scope', () => {
+      assert(manifestData, 'Manifest could not be loaded.');
+      const manifestUrl = new URL('/public/manifest.json', location.origin);
+      const start = new URL(manifestData.start_url, manifestUrl);
+      const scope = new URL(manifestData.scope, manifestUrl);
+
+      assert(start.pathname.startsWith('/public/'),
+        'Start URL does not point to /public/.');
+      assert(start.origin === scope.origin &&
+        start.pathname.startsWith(scope.pathname),
+        'Start URL is outside the manifest scope.');
+      assert(manifestData.display === 'standalone',
+        'Display mode is not standalone.');
+
+      return 'Start URL, scope and standalone display are valid.';
+    });
+
+    await check('12.3', 'PWA icons load', async () => {
+      assert(manifestData?.icons?.length >= 2,
+        'Expected at least two manifest icons.');
+
+      for (const icon of manifestData.icons) {
+        const url = new URL(icon.src, new URL('/public/manifest.json', location.origin));
+        const response = await fetch(url);
+        assert(response.ok, 'Icon failed to load: ' + icon.src);
+      }
+
+      return 'Manifest icons loaded successfully.';
+    });
+
+    report('12.3', 'Actual installation',
+      'MANUAL CHECK',
+      'Install RELAY through Chrome and launch from its installed shortcut.');
+
+    report('12.3', 'Offline standalone launch',
+      'MANUAL CHECK',
+      'Disable connectivity and launch the installed app. Verify no browser address bar.');
+
+    // TASK 12.4 — ACCESSIBILITY
+    section('12.4', 'Accessibility baseline');
+
+    await check('12.4', 'HTML document structure', async () => {
+      const response = await fetch('/public/index.html');
+      assert(response.ok, 'Could not load app HTML.');
+      const html = await response.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+
+      assert(doc.documentElement.lang,
+        'HTML language attribute is missing.');
+      assert(doc.title.trim(),
+        'Page title is missing.');
+      assert(doc.querySelector('main'),
+        'Main landmark is missing.');
+      assert(doc.querySelector('nav'),
+        'Navigation landmark is missing.');
+      const dashboardResponse = await fetch('/src/pages/dashboard.js');
+      assert(dashboardResponse.ok,
+        'Dashboard module returned HTTP ' + dashboardResponse.status);
+
+      const dashboardSource = await dashboardResponse.text();
+      assert(/<h1>\s*RELAY Dashboard\s*<\/h1>/i.test(dashboardSource),
+        'Dashboard main heading is missing.');
+
+      return 'Language, title, main, navigation and heading found.';
+    });
+
+    await check('12.4', 'Static image alternative text', async () => {
+      const response = await fetch('/public/index.html');
+      const html = await response.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+
+      const missing = [...doc.querySelectorAll('img')]
+        .filter(img => !img.hasAttribute('alt'));
+
+      assert(missing.length === 0,
+        missing.length + ' image(s) missing alt attributes.');
+
+      return 'All static images have alt attributes.';
+    });
+
+    await check('12.4', 'Static interactive accessible names', async () => {
+      const response = await fetch('/public/index.html');
+      const html = await response.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+
+      const unnamed = [...doc.querySelectorAll(
+        'button, input:not([type="hidden"]), select, textarea'
+      )].filter(element => {
+        if (element.disabled) return false;
+
+        const type = element.getAttribute('type');
+        const value = element.getAttribute('value');
+        const hasLabel = element.labels?.length > 0;
+        const hasAria = element.getAttribute('aria-label') ||
+          element.getAttribute('aria-labelledby');
+        const hasText = element.textContent.trim();
+        const hasPlaceholder = element.getAttribute('placeholder');
+
+        return !(hasLabel || hasAria || hasText ||
+          ((type === 'submit' || type === 'button') && value) ||
+          hasPlaceholder);
+      });
+
+      assert(unnamed.length === 0,
+        unnamed.length + ' static control(s) may lack accessible names.');
+
+      return 'No unnamed static controls detected.';
+    });
+
+    report('12.4', 'Keyboard navigation across six pages',
+      'MANUAL CHECK',
+      'Test Tab, Shift+Tab, Enter, Space and Escape on all six sections.');
+
+    report('12.4', 'Modal focus trap and restoration',
+      'MANUAL CHECK',
+      'Verify focus stays inside the modal and returns to its trigger.');
+
+    report('12.4', 'Form validation focus',
+      'MANUAL CHECK',
+      'Submit an empty incident form and verify focus moves to the first invalid field.');
+
+    report('12.4', 'axe-core serious and critical violations',
+      'MANUAL CHECK',
+      'Run axe-core on all six pages. This runner does not replace an axe-core audit.');
+
+  } catch (error) {
+    report('Master runner', 'Unexpected runner error',
+      'FAIL', error?.stack || error?.message || String(error));
+  }
+
+  summary.textContent =
+    counts.PASS + ' PASSED / ' +
+    counts.FAIL + ' FAILED / ' +
+    counts['MANUAL CHECK'] + ' MANUAL CHECKS';
+
+  summary.style.color = counts.FAIL ? '#c62828' : '#168044';
+  button.disabled = false;
+  button.textContent = 'RUN ALL CHECKS AGAIN';
+
+  document.title = counts.FAIL
+    ? 'RELAY — Acceptance checks failed'
+    : 'RELAY — Acceptance checks complete';
+}
+
+button.addEventListener('click', run);
+</script>
+</body>
+</html>
+
+

@@ -1,0 +1,168 @@
+import {
+  getAll, saveResource, deleteResource, ValidationError
+} from '../services/storageService.js';
+import { on, off } from '../eventBus.js';
+import * as modal from '../components/modal.js';
+import * as toast from '../components/toast.js';
+import {
+  el, btn, heading, makeField, showFieldErrors,
+  card, badge, emptyMessage, errorText
+} from './pageHelpers.js';
+
+export function init(container) {
+  let records = [];
+  let typeFilter = 'All';
+  let statusFilter = 'All';
+  let view = 'list';
+
+  async function load() {
+    try {
+      records = await getAll('resources');
+      if (view === 'list') renderList();
+    } catch (error) {
+      toast.show(errorText(error), 'error');
+    }
+  }
+
+  function renderList() {
+    view = 'list';
+    container.replaceChildren();
+    heading(container, 'Resources', 'Track supplies and support available to the community.');
+
+    const filters = el('div');
+    filters.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;';
+    const type = el('select');
+    ['All', 'Water', 'Food', 'Medicine', 'Transportation', 'Shelter'].forEach(v => {
+      const o = el('option', v); o.value = v; type.appendChild(o);
+    });
+    type.value = typeFilter;
+    type.setAttribute('aria-label', 'Filter resources by type');
+
+    const status = el('select');
+    ['All', 'Available', 'Unavailable'].forEach(v => {
+      const o = el('option', v); o.value = v; status.appendChild(o);
+    });
+    status.value = statusFilter;
+    status.setAttribute('aria-label', 'Filter resources by availability');
+
+    [type, status].forEach(control => {
+      control.style.cssText = 'padding:9px;background:#132336;color:#e8edf2;border:1px solid #243852;border-radius:6px;';
+    });
+    type.addEventListener('change', () => { typeFilter = type.value; renderCards(); });
+    status.addEventListener('change', () => { statusFilter = status.value; renderCards(); });
+    filters.append(type, status, btn('+ Add resource', () => renderForm()));
+    container.appendChild(filters);
+
+    const list = el('div');
+    list.id = 'resource-list';
+    container.appendChild(list);
+    renderCards();
+  }
+
+  function renderCards() {
+    const list = container.querySelector('#resource-list');
+    if (!list) return;
+    list.replaceChildren();
+    const filtered = records
+      .filter(r => typeFilter === 'All' || r.type === typeFilter)
+      .filter(r => statusFilter === 'All' || r.status === statusFilter);
+
+    if (!filtered.length) {
+      list.appendChild(emptyMessage('No resources registered'));
+      return;
+    }
+
+    filtered.forEach(record => {
+      const item = card();
+      const title = el('h2', record.description);
+      title.style.cssText = 'font-size:1.1rem;margin-bottom:8px;';
+      item.append(
+        title,
+        badge(record.type),
+        badge(record.status, record.status === 'Available' ? '#1db9a0' : '#8a9bb0'),
+        el('p', `Quantity: ${record.quantity} ${record.unit}`),
+        el('p', `Location: ${record.location}`),
+        el('p', `Contact: ${record.contact}`)
+      );
+      item.append(
+        btn('Edit', () => renderForm(record)),
+        btn('Remove', () => confirmRemove(record))
+      );
+      list.appendChild(item);
+    });
+  }
+
+  function renderForm(record = null) {
+    view = 'form';
+    container.replaceChildren();
+    heading(container, record ? 'Edit resource' : 'Add resource',
+      'Enter the resource information below.');
+
+    const form = el('form');
+    form.noValidate = true;
+    const type = makeField(form, 'Resource type', 'type', record?.type || 'Water',
+      'select', ['Water', 'Food', 'Medicine', 'Transportation', 'Shelter']);
+    const description = makeField(form, 'Description', 'description', record?.description || '');
+    const quantity = makeField(form, 'Quantity', 'quantity', record?.quantity ?? '', 'number');
+    quantity.min = '1';
+    quantity.step = '1';
+    const unit = makeField(form, 'Unit', 'unit', record?.unit || '');
+    const location = makeField(form, 'Location', 'location', record?.location || '');
+    const contact = makeField(form, 'Contact', 'contact', record?.contact || '');
+
+    form.appendChild(btn(record ? 'Save changes' : 'Save resource', () => {}, 'submit'));
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const data = {
+        type: type.value,
+        description: description.value.trim(),
+        quantity: quantity.value === '' ? '' : Number(quantity.value),
+        unit: unit.value.trim(),
+        location: location.value.trim(),
+        contact: contact.value.trim()
+      };
+      if (record) {
+        data.id = record.id;
+        data.status = record.status;
+        data.timestamp = record.timestamp;
+      }
+      try {
+        await saveResource(data);
+        toast.show(record ? 'Resource updated.' : 'Resource added.', 'success');
+        view = 'list';
+        await load();
+      } catch (error) {
+        if (error instanceof ValidationError) showFieldErrors(form, error.fields);
+        else toast.show(errorText(error), 'error');
+      }
+    });
+    container.append(form, btn('Cancel', renderList));
+  }
+
+  function confirmRemove(record) {
+    modal.open({
+      title: 'Remove resource?',
+      body: `Are you sure you want to remove "${record.description}"? This cannot be undone.`,
+      actions: [
+        { label: 'Cancel', onClick: () => modal.close() },
+        { label: 'Remove resource', type: 'danger', onClick: async () => {
+          modal.close();
+          try {
+            await deleteResource(record.id);
+            toast.show('Resource removed.', 'success');
+            await load();
+          } catch (error) {
+            toast.show(errorText(error), 'error');
+          }
+        }}
+      ]
+    });
+  }
+
+  const handleChange = event => {
+    if (event?.store === 'resources' && view === 'list') load();
+  };
+  on('data:changed', handleChange);
+  load();
+  return () => off('data:changed', handleChange);
+}

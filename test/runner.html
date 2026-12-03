@@ -1,0 +1,75 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RELAY Test Runner</title>
+  <style>
+    body{font-family:Arial,sans-serif;max-width:1000px;margin:35px auto;padding:0 18px;background:#f5f6f8;color:#20242b}
+    h1{margin-bottom:8px}#summary{font-weight:bold;margin:18px 0}
+    table{width:100%;border-collapse:collapse;background:white}
+    th,td{padding:11px;text-align:left;border-bottom:1px solid #ddd}
+    th{background:#e9edf2}.pass{color:#168044;font-weight:bold}.fail{color:#c62828;font-weight:bold}
+  </style>
+</head>
+<body>
+  <h1>RELAY — Automated Test Results</h1>
+  <p>Running project acceptance tests...</p>
+  <div id="summary">Please wait...</div>
+  <table>
+    <thead><tr><th>Test</th><th>Status</th><th>Details</th></tr></thead>
+    <tbody id="results"></tbody>
+  </table>
+  <script type="module">
+    import matcherTests from '../src/services/matcherService.test.js';
+    import qrTests from '../src/services/qrService.test.js';
+    import storageTests from '../src/services/storageService.test.js';
+
+    const suites = [
+      ['Matcher Service', matcherTests],
+      ['QR Service', qrTests],
+      ['Storage Validation', storageTests]
+    ];
+
+    const tbody = document.getElementById('results');
+    const summary = document.getElementById('summary');
+    let passed = 0;
+    let failed = 0;
+
+    for (const [suite, tests] of suites) {
+      for (const test of tests) {
+        const row = document.createElement('tr');
+        const name = document.createElement('td');
+        const status = document.createElement('td');
+        const details = document.createElement('td');
+
+        name.textContent = `${suite}: ${test.name}`;
+
+        try {
+          await test.run();
+          status.textContent = 'PASS';
+          status.className = 'pass';
+          details.textContent = 'Passed';
+          passed++;
+        } catch (error) {
+          status.textContent = 'FAIL';
+          status.className = 'fail';
+          details.textContent = error?.message || String(error);
+          failed++;
+        }
+
+        row.append(name, status, details);
+        tbody.appendChild(row);
+      }
+    }
+
+    summary.textContent =
+      `${passed} PASSED / ${failed} FAILED / ${passed + failed} TOTAL`;
+
+    summary.style.color = failed ? '#c62828' : '#168044';
+    document.title = failed
+      ? `FAIL — ${failed} tests`
+      : `PASS — ${passed} tests`;
+  </script>
+</body>
+</html>

@@ -1,0 +1,205 @@
+import {
+  getAll, saveIncident, updateIncidentStatus
+} from '../services/storageService.js';
+import { ValidationError } from '../services/storageService.js';
+import { on, off } from '../eventBus.js';
+import * as modal from '../components/modal.js';
+import * as toast from '../components/toast.js';
+import {
+  el, btn, heading, makeField, showFieldErrors,
+  card, badge, dateText, emptyMessage, errorText
+} from './pageHelpers.js';
+
+export function init(container) {
+  let records = [];
+  let view = 'list';
+  let selected = null;
+  let severityFilter = 'All';
+  let statusFilter = 'All';
+
+  async function load() {
+    try {
+      records = await getAll('incidents');
+      renderList();
+    } catch (error) {
+      toast.show(errorText(error), 'error');
+    }
+  }
+
+  function renderList() {
+    view = 'list';
+    container.replaceChildren();
+    heading(container, 'Incidents', 'Record and monitor community incidents.');
+
+    const toolbar = el('div');
+    toolbar.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;';
+
+    const severity = el('select');
+    ['All', 'Low', 'Medium', 'High', 'Critical'].forEach(v => {
+      const o = el('option', v); o.value = v; severity.appendChild(o);
+    });
+    severity.value = severityFilter;
+    severity.setAttribute('aria-label', 'Filter by severity');
+
+    const status = el('select');
+    ['All', 'Open', 'Closed'].forEach(v => {
+      const o = el('option', v); o.value = v; status.appendChild(o);
+    });
+    status.value = statusFilter;
+    status.setAttribute('aria-label', 'Filter by status');
+
+    severity.style.cssText = status.style.cssText =
+      'padding:9px;background:#132336;color:#e8edf2;border:1px solid #243852;border-radius:6px;';
+
+    severity.addEventListener('change', () => {
+      severityFilter = severity.value; renderCards();
+    });
+    status.addEventListener('change', () => {
+      statusFilter = status.value; renderCards();
+    });
+
+    toolbar.append(severity, status, btn('+ New Incident', () => renderForm()));
+    container.appendChild(toolbar);
+
+    const list = el('div');
+    list.id = 'incident-list';
+    container.appendChild(list);
+    renderCards();
+  }
+
+  function renderCards() {
+    const list = container.querySelector('#incident-list');
+    if (!list) return;
+    list.replaceChildren();
+
+    const filtered = records
+      .filter(r => severityFilter === 'All' || r.severity === severityFilter)
+      .filter(r => statusFilter === 'All' || r.status === statusFilter)
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+    if (!filtered.length) {
+      list.appendChild(emptyMessage('No incidents recorded'));
+      return;
+    }
+
+    filtered.forEach(record => {
+      const item = card();
+      const title = el('h2', record.title);
+      title.style.cssText = 'font-size:1.15rem;margin-bottom:8px;';
+      const severityColours = {
+        Low: '#1db9a0', Medium: '#f1c40f',
+        High: '#ff8b45', Critical: '#ff6b2b'
+      };
+      item.append(
+        title,
+        badge(record.severity, severityColours[record.severity] || '#8a9bb0'),
+        badge(record.status, record.status === 'Open' ? '#1db9a0' : '#8a9bb0'),
+        el('p', `Location: ${record.location}`),
+        el('p', `Category: ${record.category}`),
+        el('small', dateText(record.timestamp))
+      );
+      item.appendChild(btn('View details', () => renderDetail(record.id)));
+      list.appendChild(item);
+    });
+  }
+
+  function renderDetail(id) {
+    selected = records.find(r => r.id === id);
+    if (!selected) return renderList();
+    view = 'detail';
+    container.replaceChildren();
+    heading(container, 'Incident details', selected.title);
+
+    const panel = card();
+    [
+      ['Description', selected.description],
+      ['Location', selected.location],
+      ['Severity', selected.severity],
+      ['Category', selected.category],
+      ['Status', selected.status],
+      ['Recorded', dateText(selected.timestamp)]
+    ].forEach(([label, value]) => {
+      const p = el('p');
+      p.style.margin = '8px 0';
+      const strong = el('strong', `${label}: `);
+      p.append(strong, document.createTextNode(value ?? 'Ã¢â‚¬â€'));
+      panel.appendChild(p);
+    });
+    container.appendChild(panel);
+    container.appendChild(btn('Back to incidents', renderList));
+    container.appendChild(btn('Edit incident', () => renderForm(selected)));
+    if (selected.status === 'Open') {
+      container.appendChild(btn('Close incident', () => confirmClose(selected)));
+    }
+  }
+
+  function confirmClose(record) {
+    modal.open({
+      title: 'Close incident?',
+      body: `Are you sure you want to close "${record.title}"?`,
+      actions: [
+        { label: 'Cancel', onClick: () => modal.close() },
+        { label: 'Close incident', type: 'danger', onClick: async () => {
+          modal.close();
+          try {
+            await updateIncidentStatus(record.id, 'Closed');
+            toast.show('Incident closed.', 'success');
+            await load();
+            renderDetail(record.id);
+          } catch (error) {
+            toast.show(errorText(error), 'error');
+          }
+        }}
+      ]
+    });
+  }
+
+  function renderForm(record = null) {
+    view = 'form';
+    container.replaceChildren();
+    heading(container, record ? 'Edit incident' : 'New incident',
+      'Enter the incident information below.');
+
+    const form = el('form');
+    form.noValidate = true;
+    const title = makeField(form, 'Title', 'title', record?.title || '');
+    const description = makeField(form, 'Description', 'description', record?.description || '', 'textarea');
+    const location = makeField(form, 'Location', 'location', record?.location || '');
+    const severity = makeField(form, 'Severity', 'severity', record?.severity || 'Low', 'select',
+      ['Low', 'Medium', 'High', 'Critical']);
+    const category = makeField(form, 'Category', 'category', record?.category || '');
+    const submit = btn(record ? 'Save changes' : 'Create incident', () => {}, 'submit');
+    submit.remove();
+    form.appendChild(submit);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const data = {
+        title: title.value.trim(),
+        description: description.value.trim(),
+        location: location.value.trim(),
+        severity: severity.value,
+        category: category.value.trim()
+      };
+      if (record) data.id = record.id;
+      try {
+        await saveIncident(data);
+        toast.show(record ? 'Incident updated.' : 'Incident created.', 'success');
+        await load();
+      } catch (error) {
+        if (error instanceof ValidationError) showFieldErrors(form, error.fields);
+        else toast.show(errorText(error), 'error');
+      }
+    });
+    container.append(form, btn('Cancel', record ? () => renderDetail(record.id) : renderList));
+  }
+
+  const handleChange = event => {
+    if (event?.store === 'incidents' && view === 'list') load();
+    else if (event?.store === 'incidents' && view === 'detail') load().then(() => {
+      if (selected) renderDetail(selected.id);
+    });
+  };
+  on('data:changed', handleChange);
+  load();
+  return () => off('data:changed', handleChange);
+}

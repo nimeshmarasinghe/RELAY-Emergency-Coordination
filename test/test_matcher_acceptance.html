@@ -1,0 +1,73 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>RELAY Matcher Acceptance Tests</title>
+</head>
+<body>
+  <h1>RELAY Matcher Acceptance Tests</h1>
+  <pre id="results">Running tests...</pre>
+
+  <script type="module">
+    import { match } from '../src/services/matcherService.js';
+
+    const output = document.getElementById('results');
+    const results = [];
+
+    function test(name, condition, details = '') {
+      results.push(`${condition ? 'PASS' : 'FAIL'} | ${name}${details ? ' | ' + details : ''}`);
+    }
+
+    const perfect = match(
+      { resourceType: 'Food', quantity: 10, location: 'Main Hall', priority: 'Urgent' },
+      [{ id: 'perfect', type: 'Food', quantity: 20, location: 'Main Hall', status: 'Available' }]
+    );
+
+    test('100-point scoring', perfect[0]?.score === 100, `Actual: ${perfect[0]?.score}`);
+
+    const partial = match(
+      { resourceType: 'Food', quantity: 20, location: 'Main Hall', priority: 'Low' },
+      [{ id: 'partial', type: 'Food', quantity: 5, location: 'South District', status: 'Available' }]
+    );
+
+    test('55-point scoring', partial[0]?.score === 55, `Actual: ${partial[0]?.score}`);
+
+    const explanation = partial[0]?.explanation || '';
+
+    test(
+      'Explanation contains scoring criteria',
+      ['+40', '+15', '+0', '55/100'].every(value => explanation.includes(value)),
+      explanation
+    );
+
+    const tied = match(
+      { resourceType: 'Food', quantity: 5, location: 'Main Hall', priority: 'Low' },
+      [
+        { id: 'first', type: 'Food', quantity: 10, location: 'South', status: 'Available' },
+        { id: 'second', type: 'Food', quantity: 10, location: 'West', status: 'Available' }
+      ]
+    );
+
+    test(
+      'Stable order for equal scores',
+      JSON.stringify(tied.map(item => item.resource.id)) === JSON.stringify(['first', 'second']),
+      `Order: ${tied.map(item => item.resource.id).join(', ')}`
+    );
+
+    const empty = match(
+      { resourceType: 'Food', quantity: 1, location: 'Main', priority: 'Low' },
+      []
+    );
+
+    test('Empty resources return empty array', Array.isArray(empty) && empty.length === 0);
+
+    output.textContent = results.join('\n') +
+      '\n\n' + results.filter(item => item.startsWith('PASS')).length +
+      ' PASSED / ' + results.length + ' TOTAL';
+
+    document.title = results.every(item => item.startsWith('PASS'))
+      ? 'PASS - RELAY Matcher Tests'
+      : 'FAIL - RELAY Matcher Tests';
+  </script>
+</body>
+</html>

@@ -1,0 +1,121 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>RELAY QR Service Tests</title>
+</head>
+<body>
+  <h1>RELAY QR Service Tests</h1>
+  <pre id="results">Running tests...</pre>
+
+  <script src="../public/vendor/qrcode.min.js"></script>
+
+  <script type="module">
+    import {
+      encode,
+      decode,
+      generateImage,
+      QRFormatError
+    } from '../src/services/qrService.js';
+
+    const output = document.getElementById('results');
+    const results = [];
+
+    function test(name, callback) {
+      try {
+        callback();
+        results.push(`PASS | ${name}`);
+      } catch (error) {
+        results.push(`FAIL | ${name} | ${error.message}`);
+      }
+    }
+
+    const incident = {
+      title: 'Flooding near Main Road',
+      location: 'Main Road',
+      severity: 'High',
+      category: 'Flood',
+      description: 'Flood water affecting homes'
+    };
+
+    const resource = {
+      type: 'Water',
+      quantity: 100,
+      unit: 'bottles',
+      location: 'Main Hall',
+      contact: '0771234567'
+    };
+
+    const incidentJSON = encode(incident, 'incident');
+
+    test('Incident encoding includes RELAY sentinel and type', () => {
+      const parsed = JSON.parse(incidentJSON);
+      if (parsed.relay !== '1' || parsed.type !== 'incident') {
+        throw new Error('Incorrect incident payload');
+      }
+    });
+
+    test('Valid incident decoding', () => {
+      const decoded = decode(incidentJSON);
+      if (decoded.title !== incident.title) {
+        throw new Error('Incident title mismatch');
+      }
+    });
+
+    test('Missing sentinel throws QRFormatError', () => {
+      try {
+        decode(JSON.stringify({ type: 'incident' }));
+        throw new Error('Expected error was not thrown');
+      } catch (error) {
+        if (!(error instanceof QRFormatError) ||
+            !error.message.toLowerCase().includes('sentinel')) {
+          throw error;
+        }
+      }
+    });
+
+    test('Negative resource quantity is rejected', () => {
+      try {
+        decode(JSON.stringify({
+          relay: '1',
+          type: 'resource',
+          resourceType: 'Water',
+          quantity: -1,
+          unit: 'bottles',
+          location: 'Main Hall',
+          contact: '0771234567'
+        }));
+        throw new Error('Expected quantity error was not thrown');
+      } catch (error) {
+        if (!(error instanceof QRFormatError) ||
+            !error.message.toLowerCase().includes('quantity')) {
+          throw error;
+        }
+      }
+    });
+
+    async function runImageTest() {
+      try {
+        const image = await generateImage(incidentJSON);
+        if (typeof image !== 'string' ||
+            !image.startsWith('data:image')) {
+          throw new Error('Invalid image data URL');
+        }
+        results.push('PASS | QR image generation returns data URL');
+      } catch (error) {
+        results.push(`FAIL | QR image generation | ${error.message}`);
+      }
+
+      const passed = results.filter(x => x.startsWith('PASS')).length;
+      const failed = results.filter(x => x.startsWith('FAIL')).length;
+
+      output.textContent =
+        results.join('\n') +
+        `\n\n${passed} PASSED / ${failed} FAILED / ${results.length} TOTAL`;
+    }
+
+    output.textContent = results.join('\n') + '\nGenerating QR image...';
+    await runImageTest();
+  </script>
+</body>
+</html>

@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>atomicFulfill — Browser Integration Tests</title>
+  <style>
+    body { font-family: monospace; background: #0d1b2a; color: #e8edf2; padding: 24px; }
+    h1   { color: #1db9a0; margin-bottom: 16px; }
+    .pass { color: #2ecc71; }
+    .fail { color: #ff6b2b; font-weight: bold; }
+    .info { color: #8a9bb0; }
+    #summary { margin-top: 20px; font-size: 1.1em; font-weight: bold; }
+    pre { background: #132336; padding: 12px; border-radius: 6px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>atomicFulfill — Browser Integration Tests</h1>
+  <p class="info">
+    These tests run against a real IndexedDB instance in this browser tab.
+    Open DevTools → Console for detailed output.
+    A temporary database <code>relay-test-atomic</code> is created and deleted after each run.
+  </p>
+  <div id="log"></div>
+  <div id="summary"></div>
+
+<script type="module">
+// ── Minimal test harness ──────────────────────────────────────────────────────
+
+const logEl     = document.getElementById('log');
+const summaryEl = document.getElementById('summary');
+let passed = 0, failed = 0;
+
+function log(msg, cls = '') {
+  const p = document.createElement('p');
+  p.className = cls;
+  p.textContent = msg;
+  logEl.appendChild(p);
+  console.log(msg);
+}
+
+function check(label, condition, detail = '') {
+  if (condition) {
+    passed++;
+    log(`  PASS  ${label}`, 'pass');
+  } else {
+    failed++;
+    log(`  FAIL  ${label}${detail ? ' — ' + detail : ''}`, 'fail');
+  }
+}
+
+// ── Minimal DB bootstrap (mirrors db.js but uses a test-only DB name) ─────────
+
+const TEST_DB = 'relay-test-atomic';
+
+function openTestDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(TEST_DB, 1);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      db.createObjectStore('resources', { keyPath: 'id' });
+      db.createObjectStore('requests',  { keyPath: 'id' });
+    };
+    req.onsuccess = (e) => resolve(e.target.result);
+    req.onerror   = (e) => reject(e.target.error);
+  });
+}
+
+function deleteTestDB() {
+  return new Promise((resolve) => {
+    const req = indexedDB.deleteDatabase(TEST_DB);
+    req.onsuccess = resolve;
+    req.onerror   = resolve; // ignore errors on cleanup
+  });
+}
+
+// ── Paste of the atomicFulfill logic under test ───────────────────────────────
+// This is a self-contained copy that takes a db parameter rather than calling
+// openDB(), so we can inject our test database without touching the real one.
+
+function atomicFulfill(database, requestId, resourceId) {
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = database.transaction(['resources', 'requests'], 'readwrite');
+    } catch (err) {
+      return reject(new Error(`could not open transaction: ${err.message}`));
+    }
+
+    const resourceStore = tx.objectStore('resources');
+    const requestStore  = tx.objectStore('requests');
+
+    tx.onerror = (event) => reject(new Error(
+      `transaction error: ${event.target.error?.message ?? 'unknown'}`
+    ));
+    tx.onabort = () => reject(new Error(
+      `transaction aborted: ${tx.error?.message ?? 'unknown'}`
+    ));
+
+    const resourceReq = resourceStore.get(resourceId);
+
+    resourceReq.onerror = (event) => reject(new Error(
+      `could not read resource: ${event.target.error?.message}`
+    ));
+
+    resourceReq.onsuccess = (event) => {
+      const resource = event.target.result;
+      if (!resource) {
+        tx.abort();
+        return reject(new Error(`resource "${resourceId}" not found`));
+      }
+
+      const requestReq = requestStore.get(requestId);
+
+      requestReq.onerror = (event) => reject(new Error(
+        `could not read request: ${event.target.error?.message}`
+      ));
+
+      requestReq.onsuccess = (event) => {
+        const request = event.target.result;
+        if (!request) {
+          tx.abort();
+          return reject(new Error(`request "${requestId}" not found`));
+        }
+
+        const updatedResource = { ...resource, status: 'Unavailable' };
+        const updatedRequest  = {
+          ...request,
+          status:            'Fulfilled',
+          matchedResourceId: resourceId,
+        };
+
+        resourceStore.put(updatedResource);
+        requestStore.put(updatedRequest);
+
+        tx.oncomplete = () => resolve({ resource: updatedResource, request: updatedRequest });
+      };
+    };
+  });
+}
+
+// Helper: read a record back from the test DB in a fresh readonly transaction
+function readRecord(db, storeName, id) {
+  return new Promise((resolve, reject) => {
+    const tx  = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).get(id);
+    req.onsuccess = (e) => resolve(e.target.result);
+    req.onerror   = (e) => reject(e.target.error);
+  });
+}
+
+// Helper: write seed records for a test
+function seedRecords(db, resources, requests) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['resources', 'requests'], 'readwrite');
+    tx.oncomplete = resolve;
+    tx.onerror    = (e) => reject(e.target.error);
+    resources.forEach(r => tx.objectStore('resources').put(r));
+    requests.forEach(r  => tx.objectStore('requests').put(r));
+  });
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+async function runTests() {
+  let db;
+  try {
+    db = await openTestDB();
+  } catch (err) {
+    log(`FATAL: could not open test database: ${err.message}`, 'fail');
+    return;
+  }
+
+  // ────────────────────────────────────────────────────────────────────────────
+  log('\n── Test 1: Success case — both records update atomically', 'info');
+  // ────────────────────────────────────────────────────────────────────────────
+  await seedRecords(db, [
+    { id: 'res-1', type: 'Water', status: 'Available', quantity: 10 },
+  ], [
+    { id: 'req-1', resourceType: 'Water', status: 'Open', quantity: 5, matchedResourceId: null },
+  ]);
+
+  let result;
+  try {
+    result = await atomicFulfill(db, 'req-1', 'res-1');
+  } catch (err) {
+    log(`  atomicFulfill threw: ${err.message}`, 'fail');
+  }
+
+  const res1After = await readRecord(db, 'resources', 'res-1');
+  const req1After = await readRecord(db, 'requests',  'req-1');
+
+  check('atomicFulfill resolves without throwing',  result !== undefined);
+  check('resolved resource has status Unavailable', result?.resource?.status === 'Unavailable');
+  check('resolved request has status Fulfilled',    result?.request?.status  === 'Fulfilled');
+  check('resolved request has matchedResourceId',   result?.request?.matchedResourceId === 'res-1');
+  check('resource persisted as Unavailable in DB',  res1After?.status === 'Unavailable');
+  check('request persisted as Fulfilled in DB',     req1After?.status === 'Fulfilled');
+  check('request matchedResourceId persisted',      req1After?.matchedResourceId === 'res-1');
+  check('original quantity preserved on resource',  res1After?.quantity === 10);
+
+  // ────────────────────────────────────────────────────────────────────────────
+  log('\n── Test 2: Failure case — missing resource aborts transaction', 'info');
+  // ────────────────────────────────────────────────────────────────────────────
+  await seedRecords(db, [], [
+    { id: 'req-2', resourceType: 'Food', status: 'Open', quantity: 3, matchedResourceId: null },
+  ]);
+
+  let threw2 = false;
+  try {
+    await atomicFulfill(db, 'req-2', 'res-NONEXISTENT');
+  } catch (err) {
+    threw2 = true;
+    check('error message mentions missing resource', err.message.includes('not found'));
+  }
+  check('atomicFulfill rejects when resource missing', threw2);
+
+  // req-2 must still be Open — the abort must not have changed it
+  const req2After = await readRecord(db, 'requests', 'req-2');
+  check('request status unchanged after abort', req2After?.status === 'Open');
+  check('request matchedResourceId still null', req2After?.matchedResourceId === null);
+
+  // ────────────────────────────────────────────────────────────────────────────
+  log('\n── Test 3: Failure case — missing request aborts transaction', 'info');
+  // ────────────────────────────────────────────────────────────────────────────
+  await seedRecords(db, [
+    { id: 'res-3', type: 'Shelter', status: 'Available', quantity: 2 },
+  ], []);
+
+  let threw3 = false;
+  try {
+    await atomicFulfill(db, 'req-NONEXISTENT', 'res-3');
+  } catch (err) {
+    threw3 = true;
+    check('error message mentions missing request', err.message.includes('not found'));
+  }
+  check('atomicFulfill rejects when request missing', threw3);
+
+  // res-3 must still be Available — the abort must not have changed it
+  const res3After = await readRecord(db, 'resources', 'res-3');
+  check('resource status unchanged after abort', res3After?.status === 'Available');
+
+  // ────────────────────────────────────────────────────────────────────────────
+  log('\n── Test 4: Return value shape', 'info');
+  // ────────────────────────────────────────────────────────────────────────────
+  await seedRecords(db, [
+    { id: 'res-4', type: 'Food', status: 'Available', quantity: 20, location: 'Hall A' },
+  ], [
+    { id: 'req-4', resourceType: 'Food', status: 'Open', quantity: 10, matchedResourceId: null },
+  ]);
+
+  const r4 = await atomicFulfill(db, 'req-4', 'res-4');
+  check('return value has resource key',                   'resource' in r4);
+  check('return value has request key',                    'request'  in r4);
+  check('returned resource id correct',                    r4.resource.id === 'res-4');
+  check('returned request id correct',                     r4.request.id  === 'req-4');
+  check('returned resource preserves non-status fields',   r4.resource.location === 'Hall A');
+
+  // ────────────────────────────────────────────────────────────────────────────
+  // Cleanup
+  // ────────────────────────────────────────────────────────────────────────────
+  db.close();
+  await deleteTestDB();
+
+  summaryEl.textContent = `Results: ${passed} passed, ${failed} failed`;
+  summaryEl.className   = failed > 0 ? 'fail' : 'pass';
+  console.log(`\nResults: ${passed} passed, ${failed} failed`);
+}
+
+runTests().catch(err => {
+  log(`Unhandled error: ${err.message}`, 'fail');
+  console.error(err);
+});
+</script>
+</body>
+</html>
